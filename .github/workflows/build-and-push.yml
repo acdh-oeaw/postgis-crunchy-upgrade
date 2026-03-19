@@ -33,8 +33,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          # $repo resolves to the repository name in lowercase
-          images: ghcr.io/${{ github.repository_owner }}/$repo
+          images: ghcr.io/${{ github.repository_owner }}/postgis-crunchy-upgrade
           tags: |
             type=ref,event=branch
             type=ref,event=tag
