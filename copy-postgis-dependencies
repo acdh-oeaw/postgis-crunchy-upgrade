@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+
+# Created using Academic-AI.at, GPT-5, March 2026, edited
+set -Eeuo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <postgis*.so ...> [DEST_DIR]"
+  echo "Example: $0 /usr/pgsql-*/lib/postgis*.so /tmp/postgis-deps"
+  exit 1
+fi
+
+# Separate DEST (last arg if it's a dir path or doesn't match *.so) from sources
+DEST=""
+ARGS=("$@")
+if [[ ${ARGS[-1]} != *.so* && ${#ARGS[@]} -ge 2 ]]; then
+  DEST="${ARGS[-1]}"
+  unset 'ARGS[-1]'
+fi
+
+# Resolve sources (expand globs)
+SOURCES=()
+for s in "${ARGS[@]}"; do
+  # shellcheck disable=SC2086
+  for f in $s; do
+    if [[ -e "$f" ]]; then
+      SOURCES+=("$f")
+    fi
+  done
+done
+
+if [[ ${#SOURCES[@]} -eq 0 ]]; then
+  echo "No matching postgis*.so files were found among the inputs."
+  exit 2
+fi
+
+DEST="${DEST:-/tmp/postgis-deps-$$}"
+mkdir -p "$DEST"
+
+echo "Destination: $DEST"
+echo "Sources:"
+printf '  %s\n' "${SOURCES[@]}"
+
+# Parse paths from ldd output
+# Handles lines like:
+#   libpq.so.5 => /usr/lib/x86_64-linux-gnu/libpq.so.5 (0x...)
+#   /lib64/ld-linux-x86-64.so.2 (0x...)
+# Skips:
+#   linux-vdso.so.1 (0x...)
+#   => not found
+ldd_paths() {
+  local obj="$1"
+  ldd "$obj" 2>/dev/null | awk '
+    /=>/ {
+      # e.g., "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x...)"
+      if ($3 ~ /^\//) print $3;
+      next
+    }
+    /^[[:space:]]*linux-vdso/ { next }
+    /^[[:space:]]*\// { print $1 }
+  ' | sort -u
+}
+
+# Build the transitive closure of dependencies using ldd recursively
+declare -A seen=()
+queue=()
+
+# Seed with the input .so files themselves
+for f in "${SOURCES[@]}"; do
+  # Copy the .so itself later; add to queue to also collect its deps
+  if [[ -r "$f" ]]; then
+    # Track the object itself as a "dependency" to ensure we copy it too
+    real="$(readlink -f "$f" || true)"
+    obj="${real:-$f}"
+    if [[ -n "$obj" && -e "$obj" && -z "${seen[$obj]+x}" ]]; then
+      seen["$obj"]=1
+      queue+=("$obj")
+    fi
+  fi
+done
+
+# BFS/DFS through dependencies
+for cur in ${queue[@]}; do
+  # Collect dependencies into an array, splitting only on newlines
+  oldIFS=$IFS
+  IFS=$'\n'
+  deps=($(ldd_paths "$cur" || true))
+  IFS=$oldIFS
+
+  for lib in "${deps[@]}"; do
+
+    # Filter out empty/non-existent
+    if [[ -z "$lib" || ! -e "$lib" ]]; then
+      continue
+    fi
+
+    # skip the dynamic loader
+    case "$lib" in
+      */ld-linux*.so*|*/ld-*.so*) continue ;;
+    esac
+
+    if [[ -z "${seen[$lib]+x}" ]]; then
+      seen["$lib"]=1
+      queue+=("$lib")
+    fi
+  done
+done
+
+# Helper: compute SHA-256 with shasum
+hash256() {
+  shasum -a 256 "$1" | awk '{print $1}'
+}
+
+# Copy all unique libs (flatten into DEST). We dereference symlinks.
+echo "Copying $((${#seen[@]})) files into $DEST ..."
+copied=0
+for lib in "${!seen[@]}"; do
+  base="$(basename "$lib")"
+  target="$DEST/$base"
+
+  # Compute source hash once
+  src_hash="$(hash256 "$lib")"
+
+  if [[ -e "$target" ]]; then
+    tgt_hash="$(hash256 "$target")"
+    if [[ "$tgt_hash" != "$src_hash" ]]; then
+      n=1
+      found_match=0
+      while [[ -e "$DEST/${base}.$n" ]]; do
+        if [[ "$(hash256 "$DEST/${base}.$n")" == "$src_hash" ]]; then
+          target="$DEST/${base}.$n"
+          found_match=1
+          break
+        fi
+        ((n++))
+      done
+      if [[ "$found_match" -eq 0 ]]; then
+        target="$DEST/${base}.$n"
+      fi
+    fi
+  fi
+
+  install -m 0644 "$lib" "$target"
+  copied=$(($copied + 1))
+done
+
+echo "Done. Copied $copied files into: $DEST"
+echo "Tip: set LD_LIBRARY_PATH=$DEST at runtime to test loading."

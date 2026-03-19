@@ -1,0 +1,1 @@
+# Postgis aware upgrade container for the crunchydata operator
